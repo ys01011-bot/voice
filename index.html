@@ -31,12 +31,13 @@
     }
     .log {
       background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px;
-      height: 190px; overflow-y: auto; font-size: 0.82rem; font-family: monospace;
+      height: 200px; overflow-y: auto; font-size: 0.82rem; font-family: monospace;
       display: flex; flex-direction: column; gap: 5px;
     }
     .ok { color: #34d399; }
     .end { color: #c084fc; }
     .err { color: #f87171; }
+    .warn { color: #fbbf24; }
     .row { display: flex; gap: 8px; }
     .row input { margin-bottom: 0; flex: 1; }
     .row button {
@@ -78,6 +79,7 @@
     (function () {
       var END_PATTERNS = ['잘 말했', '고마워', '좋은 발표', '마무리', '정리하면', '수고했', '발표 끝', '그만'];
       var STORE_KEY = 'smart_nameplate_teacher_mic_v1';
+      var isAndroid = /Android/i.test(navigator.userAgent || '');
 
       var gasInput = document.getElementById('gasUrl');
       var roomInput = document.getElementById('roomCode');
@@ -95,8 +97,11 @@
       roomInput.value = params.get('room') || saved.room || '1234';
 
       var active = false;
+      var starting = false;
       var rec = null;
       var interimTimer = null;
+      var restartTimer = null;
+      var abortCount = 0;
       var lastSentAt = 0;
       var lastSentText = '';
 
@@ -164,37 +169,53 @@
         }
       }
 
-      micBtn.addEventListener('click', function () {
-        if (active) {
-          active = false;
-          clearTimeout(interimTimer);
-          if (rec) try { rec.stop(); } catch (_) {}
-          micBtn.textContent = '🎤 음성 인식 시작 (ko-KR)';
-          micBtn.classList.remove('active');
-          liveText.textContent = '중지됨';
-          return;
+      function stopRecognition(reason) {
+        active = false;
+        starting = false;
+        clearTimeout(interimTimer);
+        clearTimeout(restartTimer);
+        if (rec) {
+          try {
+            rec.onend = null;
+            rec.onerror = null;
+            rec.onresult = null;
+            rec.stop();
+          } catch (_) {}
+          rec = null;
         }
+        micBtn.textContent = '🎤 음성 인식 시작 (ko-KR)';
+        micBtn.classList.remove('active');
+        liveText.textContent = reason || '중지됨';
+      }
 
+      function launchRecognizer() {
         var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SR) {
           addLog('Chrome 또는 Edge 브라우저에서 열어주세요.', 'err');
+          stopRecognition('음성 인식 미지원 브라우저');
           return;
         }
 
-        rec = new SR();
-        rec.lang = 'ko-KR';
-        rec.continuous = true;
-        rec.interimResults = true;
+        var instance = new SR();
+        instance.lang = 'ko-KR';
+        instance.continuous = !isAndroid; // Android는 단발 + 안전 재시작이 안정적
+        instance.interimResults = true;
+        instance.maxAlternatives = 1;
 
-        rec.onstart = function () {
-          active = true;
+        instance.onstart = function () {
+          starting = false;
+          if (!active) return;
           micBtn.textContent = '⏹️ 음성 인식 중 (눌러서 중지)';
           micBtn.classList.add('active');
           liveText.textContent = '듣고 있습니다...';
-          addLog('마이크 연결 성공', 'ok');
         };
 
-        rec.onresult = function (e) {
+        instance.onspeechstart = function () {
+          abortCount = 0;
+        };
+
+        instance.onresult = function (e) {
+          abortCount = 0;
           var interim = '', finalTxt = '';
           for (var i = e.resultIndex; i < e.results.length; i++) {
             var str = e.results[i][0].transcript;
@@ -215,15 +236,73 @@
           }
         };
 
-        rec.onerror = function (e) {
+        instance.onerror = function (e) {
+          if (!active) return;
+          if (e.error === 'no-speech') {
+            return;
+          }
+          if (e.error === 'aborted') {
+            abortCount++;
+            addLog('음성 인식 중단(aborted) #' + abortCount, 'warn');
+            if (abortCount >= 3) {
+              addLog('3회 연속 중단됨: 다른 탭/앱의 마이크 사용 또는 Google 음성 서비스/네트워크 차단을 확인하세요.', 'err');
+              stopRecognition('연속 중단(aborted)으로 정지됨');
+            }
+            return;
+          }
           addLog('음성 인식 오류: ' + e.error, 'err');
+          if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
+            stopRecognition('오류로 중지됨 (' + e.error + ')');
+          }
         };
 
-        rec.onend = function () {
-          if (active) try { rec.start(); } catch (_) {}
+        instance.onend = function () {
+          if (!active) return;
+          clearTimeout(restartTimer);
+          restartTimer = setTimeout(function () {
+            if (active) launchRecognizer();
+          }, 400);
         };
 
-        rec.start();
+        rec = instance;
+        try {
+          instance.start();
+        } catch (err) {
+          addLog('시작 예외: ' + err.message, 'err');
+          stopRecognition('시작 실패');
+        }
+      }
+
+      micBtn.addEventListener('click', async function () {
+        if (active || starting) {
+          stopRecognition('사용자가 중지함');
+          addLog('음성 인식 중지');
+          return;
+        }
+
+        starting = true;
+        abortCount = 0;
+
+        // 1단계: 실제 마이크 하드웨어/권한 사전 점검
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          try {
+            var testStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            testStream.getTracks().forEach(function (t) { t.stop(); });
+          } catch (micErr) {
+            starting = false;
+            var reason = micErr.name === 'NotFoundError' ? '연결된 마이크 장치가 없습니다.'
+              : micErr.name === 'NotReadableError' ? '다른 앱이나 탭이 마이크를 독점 사용 중입니다.'
+              : micErr.name === 'NotAllowedError' ? '마이크 권한이 거부되었습니다.'
+              : micErr.message;
+            addLog('마이크 점검 실패 (' + micErr.name + '): ' + reason, 'err');
+            liveText.textContent = reason;
+            return;
+          }
+        }
+
+        active = true;
+        addLog('마이크 점검 완료 → 음성 인식 시작', 'ok');
+        launchRecognizer();
       });
 
       manualBtn.addEventListener('click', function () {
